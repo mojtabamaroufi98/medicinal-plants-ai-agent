@@ -28,7 +28,7 @@ client = OpenAI(
     timeout=60.0
 )
 
-MODEL_NAME = "anthropic/claude-sonnet-5"
+MODEL_NAME = "gpt-5.6-terra"
 
 
 # =========================
