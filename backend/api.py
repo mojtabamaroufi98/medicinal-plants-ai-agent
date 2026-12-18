@@ -1,6 +1,7 @@
 import os
 import uuid
 import logging
+import time
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -93,108 +94,122 @@ def ask_agent_stream(request: QuestionRequest):
 async def identify_plant_endpoint(
     image: UploadFile = File(...)
 ):
-    file_path = f"/tmp/{uuid.uuid4()}.jpg"
+    request_started_at = time.perf_counter()
+    request_id = str(uuid.uuid4())
+    file_path = f"/tmp/{request_id}.jpg"
+
+    logger.info(
+        "[%s] Image identification request started (filename=%r, content_type=%r)",
+        request_id,
+        image.filename,
+        image.content_type,
+    )
 
     try:
-        logger.info("Plant identification started")
-
-        # بررسی فایل
+        # بررسی فایل ورودی
         max_size = 10 * 1024 * 1024
         contents = await image.read(max_size + 1)
 
         if not contents:
-            raise HTTPException(
-                status_code=400,
-                detail="تصویر ارسالی خالی است."
-            )
+            logger.warning("[%s] Rejected empty image upload", request_id)
+            raise HTTPException(status_code=400, detail="تصویر ارسالی خالی است.")
 
         if len(contents) > max_size:
-            raise HTTPException(
-                status_code=413,
-                detail="حجم تصویر بیش از حد مجاز است."
-            )
+            logger.warning("[%s] Rejected oversized image upload (%s bytes)", request_id, len(contents))
+            raise HTTPException(status_code=413, detail="حجم تصویر بیش از حد مجاز است.")
 
-        logger.info(
-            "Image received: %s bytes",
-            len(contents)
-        )
+        logger.info("[%s] Image received (%s bytes)", request_id, len(contents))
 
-        # ذخیره موقت تصویر
         with open(file_path, "wb") as file:
             file.write(contents)
+        logger.info("[%s] Temporary upload saved", request_id)
 
-        logger.info("Calling identify_plant")
-
-        # اجرای تابع شناسایی در Thread Pool
-        identification = await run_in_threadpool(
-            identify_plant,
-            file_path
-        )
-
-        logger.info("Plant identification completed")
+        # مرحله اول: شناسایی تصویر با PlantNet
+        plantnet_started_at = time.perf_counter()
+        logger.info("[%s] Stage 1/2: calling PlantNet identification", request_id)
+        identification = await run_in_threadpool(identify_plant, file_path)
+        plantnet_duration = time.perf_counter() - plantnet_started_at
 
         if identification.get("error"):
             error_code = identification.get("error_code", "unknown")
-            logger.warning("PlantNet identification failed: %s", error_code)
+            logger.error(
+                "[%s] Stage 1/2 failed: PlantNet error_code=%s duration=%.2fs message=%s",
+                request_id,
+                error_code,
+                plantnet_duration,
+                identification.get("error"),
+            )
             status, detail = {
                 "invalid_image": (400, "فایل ارسالی تصویر قابل پردازشی نیست."),
                 "no_match": (422, "گیاهی در این تصویر شناسایی نشد."),
                 "timeout": (504, "سرویس شناسایی گیاه به‌موقع پاسخ نداد."),
+                "rate_limited": (503, "محدودیت درخواست سرویس شناسایی گیاه اعمال شده است. کمی بعد دوباره تلاش کنید."),
+                "authentication_error": (502, "احراز هویت سرویس شناسایی گیاه ناموفق بود. تنظیم کلید سرویس را بررسی کنید."),
+                "invalid_response": (502, "پاسخ سرویس شناسایی گیاه قابل پردازش نبود."),
+                "service_error": (502, "سرویس شناسایی گیاه پاسخ قابل استفاده‌ای نداد."),
             }.get(error_code, (502, "سرویس شناسایی گیاه پاسخ قابل استفاده‌ای نداد."))
             raise HTTPException(status_code=status, detail=detail)
 
         if not identification.get("best_match"):
-            raise HTTPException(
-                status_code=502,
-                detail="شناسایی گیاه ناموفق بود."
-            )
+            logger.error("[%s] PlantNet returned no best_match (duration=%.2fs)", request_id, plantnet_duration)
+            raise HTTPException(status_code=502, detail="شناسایی گیاه ناموفق بود.")
 
-        # ساخت پروفایل گیاه
-        plant = await run_in_threadpool(
-            build_plant_profile,
-            identification
+        logger.info(
+            "[%s] Stage 1/2 completed: PlantNet succeeded (duration=%.2fs)",
+            request_id,
+            plantnet_duration,
         )
 
+        # مرحله دوم: ساخت پروفایل با Sarovi
+        profile_started_at = time.perf_counter()
+        logger.info("[%s] Stage 2/2: calling Sarovi to build plant profile", request_id)
+        plant = await run_in_threadpool(build_plant_profile, identification)
+        profile_duration = time.perf_counter() - profile_started_at
+
         if plant is None:
+            logger.error(
+                "[%s] Stage 2/2 failed: Sarovi returned an empty/unparseable profile (duration=%.2fs)",
+                request_id,
+                profile_duration,
+            )
             raise HTTPException(
                 status_code=502,
-                detail="اطلاعات کافی برای ساخت پروفایل گیاه دریافت نشد."
+                detail="اطلاعات کافی برای ساخت پروفایل گیاه دریافت نشد.",
             )
 
-        # استخراج میزان اطمینان
         plants = identification.get("plants", [])
+        confidence = plants[0].get("confidence", 0.0) if plants else 0.0
 
-        confidence = 0.0
+        logger.info(
+            "[%s] Stage 2/2 completed: plant profile created (duration=%.2fs)",
+            request_id,
+            profile_duration,
+        )
+        logger.info(
+            "[%s] Image identification succeeded (total_duration=%.2fs)",
+            request_id,
+            time.perf_counter() - request_started_at,
+        )
 
-        if plants:
-            confidence = plants[0].get("confidence", 0.0)
-
-        logger.info("Plant profile created successfully")
-
-        return {
-            "plant": plant,
-            "confidence": confidence
-        }
+        return {"plant": plant, "confidence": confidence}
 
     except (HTTPException, MissingServiceKey, APIError):
         raise
 
     except Exception:
-        logger.exception("Plant identification error")
-
+        logger.exception("[%s] Unexpected image identification failure", request_id)
         raise HTTPException(
             status_code=500,
-            detail="خطا در شناسایی گیاه. لطفاً دوباره تلاش کنید."
+            detail="خطا در شناسایی گیاه. لطفاً دوباره تلاش کنید.",
         )
 
     finally:
-        # حذف فایل موقت
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
-                logger.info("Temporary image deleted")
+                logger.info("[%s] Temporary uploaded image deleted", request_id)
             except OSError:
-                logger.exception("Could not delete temporary image")
+                logger.exception("[%s] Could not delete temporary uploaded image", request_id)
 
 
 @app.get("/api/plants")
