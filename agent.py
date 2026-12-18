@@ -31,13 +31,13 @@ def require_key(name):
 def get_client():
     return OpenAI(
         api_key=require_key("OPENROUTER_API_KEY"),
-        base_url="https://api.sarovi.ir/v1",
+        base_url="https://router.requesty.ai/v1",
         timeout=25.0,
         max_retries=0,
     )
 
 
-MODEL_NAME = "z-ai/glm-5.3-flash"
+MODEL_NAME = "novita/ling-3.1-flash"
 
 
 # =========================
