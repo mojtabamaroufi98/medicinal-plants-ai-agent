@@ -1,7 +1,9 @@
 import json
+import logging
 import mimetypes
 import os
 import tempfile
+import time
 from PIL import Image, UnidentifiedImageError
 import requests
 from dotenv import load_dotenv
@@ -14,6 +16,8 @@ from openai import OpenAI
 
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 # کلیدها از Environment Variables خوانده می‌شوند؛ در Render نیازی به فایل .env نیست.
 MODEL_API_KEY_ENV = "OPENROUTER_API_KEY"
@@ -296,9 +300,11 @@ system_prompt = """
 # PlantNet
 # =========================
 def identify_plant(image_path):
-    """شناسایی تصویر با PlantNet و بازگرداندن نتیجه یا خطای دسته‌بندی‌شده."""
+    """شناسایی تصویر با PlantNet همراه با لاگ مرحله‌ای و خطاهای دسته‌بندی‌شده."""
+    started_at = time.perf_counter()
     plantnet_key = os.getenv(PLANTNET_API_KEY_ENV)
     if not plantnet_key:
+        logger.error("PlantNet API key is missing (environment variable: %s)", PLANTNET_API_KEY_ENV)
         raise MissingServiceKey(PLANTNET_API_KEY_ENV)
 
     url = "https://my-api.plantnet.org/v2/identify/all"
@@ -307,22 +313,25 @@ def identify_plant(image_path):
         "lang": "en",
         "nb-results": 3,
     }
-
     converted_path = None
 
     try:
-        # نام یکتا مانع تداخل درخواست‌های هم‌زمان می‌شود.
+        logger.info("PlantNet: image preprocessing started")
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_file:
             converted_path = temp_file.name
 
         with Image.open(image_path) as source_image:
             image = source_image.convert("RGB")
             image.save(converted_path, format="JPEG", quality=95)
+            image.close()
 
+        image_size = os.path.getsize(converted_path)
+        logger.info("PlantNet: image converted to JPEG (%s bytes)", image_size)
+
+        logger.info("PlantNet: sending identification request")
+        request_started_at = time.perf_counter()
         with open(converted_path, "rb") as image_file:
-            files = {
-                "images": ("plant.jpg", image_file, "image/jpeg")
-            }
+            files = {"images": ("plant.jpg", image_file, "image/jpeg")}
             response = requests.post(
                 url,
                 params=params,
@@ -331,32 +340,56 @@ def identify_plant(image_path):
                 timeout=30,
             )
 
+        request_duration = time.perf_counter() - request_started_at
+        logger.info(
+            "PlantNet: response received (status=%s, duration=%.2fs)",
+            response.status_code,
+            request_duration,
+        )
+
         if response.status_code != 200:
+            # متن پاسخ فقط به‌صورت محدود در لاگ ثبت می‌شود؛ کلید API هرگز لاگ نمی‌شود.
+            logger.error(
+                "PlantNet: API returned HTTP %s; response_preview=%r",
+                response.status_code,
+                response.text[:500],
+            )
+            if response.status_code == 429:
+                error_code = "rate_limited"
+            elif response.status_code in (401, 403):
+                error_code = "authentication_error"
+            else:
+                error_code = "service_error"
             return {
-                "error": f"PlantNet Error {response.status_code}",
-                "error_code": "service_error",
+                "error": f"PlantNet returned HTTP {response.status_code}",
+                "error_code": error_code,
             }
 
-        result = response.json()
+        try:
+            result = response.json()
+        except ValueError:
+            logger.exception("PlantNet: response JSON parsing failed")
+            return {
+                "error": "پاسخ PlantNet در قالب قابل‌خواندن نبود.",
+                "error_code": "invalid_response",
+            }
 
-    except (UnidentifiedImageError, OSError):
+    except (UnidentifiedImageError, OSError) as error:
+        logger.exception("PlantNet: image processing failed: %s", error)
         return {
             "error": "فایل ارسالی تصویر قابل پردازشی نیست.",
             "error_code": "invalid_image",
         }
     except requests.Timeout:
+        logger.exception("PlantNet: request timed out after 30 seconds")
         return {
             "error": "مهلت پاسخ‌گویی PlantNet به پایان رسید.",
             "error_code": "timeout",
         }
     except requests.RequestException as error:
+        logger.exception("PlantNet: network request failed: %s", error)
         return {
             "error": f"خطا در ارتباط با PlantNet: {error}",
-            "error_code": "service_error",
-        }
-    except ValueError:
-        return {
-            "error": "پاسخ PlantNet در قالب قابل‌خواندن نبود.",
             "error_code": "service_error",
         }
     finally:
@@ -364,7 +397,7 @@ def identify_plant(image_path):
             try:
                 os.remove(converted_path)
             except OSError:
-                pass
+                logger.exception("PlantNet: could not delete converted temporary image")
 
     plants = []
     for item in result.get("results", []):
@@ -377,11 +410,17 @@ def identify_plant(image_path):
 
     best_match = result.get("bestMatch")
     if not best_match:
+        logger.warning("PlantNet: request succeeded but no plant match was returned")
         return {
             "error": "گیاهی در این تصویر شناسایی نشد.",
             "error_code": "no_match",
         }
 
+    logger.info(
+        "PlantNet: identification succeeded (candidates=%s, total_duration=%.2fs)",
+        len(plants),
+        time.perf_counter() - started_at,
+    )
     return {
         "best_match": best_match,
         "plants": plants,
