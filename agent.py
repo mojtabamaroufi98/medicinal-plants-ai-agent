@@ -1,7 +1,8 @@
 import json
 import mimetypes
 import os
-from PIL import Image
+import tempfile
+from PIL import Image, UnidentifiedImageError
 import requests
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -14,21 +15,40 @@ from openai import OpenAI
 
 load_dotenv()
 
-api_key = os.getenv("OPENROUTER_API_KEY")
-plantNet_api_key = os.getenv("PLANTNET_API_KEY")
-
-
-# =========================
-# AI Client
-# =========================
-
-client = OpenAI(
-    api_key=api_key,
-    base_url="https://api.sarovi.ir/v1",
-    timeout=60.0
-)
-
+# کلیدها از Environment Variables خوانده می‌شوند؛ در Render نیازی به فایل .env نیست.
+MODEL_API_KEY_ENV = "OPENROUTER_API_KEY"
+PLANTNET_API_KEY_ENV = "PLANTNET_API_KEY"
+SAROVI_BASE_URL = "https://api.sarovi.ir/v1"
 MODEL_NAME = "openai/gpt-6.1-terra"
+
+
+class MissingServiceKey(Exception):
+    """وقتی کلید یکی از سرویس‌های خارجی تنظیم نشده باشد."""
+
+    def __init__(self, variable_name: str):
+        self.variable_name = variable_name
+        super().__init__(variable_name)
+
+
+_client = None
+
+
+def get_client():
+    """ساخت تنبل کلاینت؛ نبود کلید نباید مانع بالا آمدن FastAPI شود."""
+    global _client
+
+    api_key = os.getenv(MODEL_API_KEY_ENV)
+    if not api_key:
+        raise MissingServiceKey(MODEL_API_KEY_ENV)
+
+    if _client is None:
+        _client = OpenAI(
+            api_key=api_key,
+            base_url=SAROVI_BASE_URL,
+            timeout=60.0,
+        )
+
+    return _client
 
 
 # =========================
@@ -276,140 +296,96 @@ system_prompt = """
 # PlantNet
 # =========================
 def identify_plant(image_path):
+    """شناسایی تصویر با PlantNet و بازگرداندن نتیجه یا خطای دسته‌بندی‌شده."""
+    plantnet_key = os.getenv(PLANTNET_API_KEY_ENV)
+    if not plantnet_key:
+        raise MissingServiceKey(PLANTNET_API_KEY_ENV)
 
     url = "https://my-api.plantnet.org/v2/identify/all"
-
     params = {
-        "api-key": plantNet_api_key,
+        "api-key": plantnet_key,
         "lang": "en",
-        "nb-results": 3
+        "nb-results": 3,
     }
 
-    converted_path = "plantnet_image.jpg"
+    converted_path = None
 
     try:
+        # نام یکتا مانع تداخل درخواست‌های هم‌زمان می‌شود.
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_file:
+            converted_path = temp_file.name
 
-        # =========================
-        # Convert Image to JPEG
-        # =========================
+        with Image.open(image_path) as source_image:
+            image = source_image.convert("RGB")
+            image.save(converted_path, format="JPEG", quality=95)
 
-        image = Image.open(image_path)
-
-        # اگر تصویر شفافیت داشته باشد،
-        # آن را به RGB تبدیل می‌کنیم
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-
-        image.save(
-            converted_path,
-            format="JPEG",
-            quality=95
-        )
-
-        image.close()
-
-        # =========================
-        # Send Image to PlantNet
-        # =========================
-
-        with open(
-            converted_path,
-            "rb"
-        ) as image_file:
-
-            files = [
-                (
-                    "images",
-                    (
-                        "plant.jpg",
-                        image_file,
-                        "image/jpeg"
-                    )
-                )
-            ]
-
-            data = {
-                "organs": "auto"
+        with open(converted_path, "rb") as image_file:
+            files = {
+                "images": ("plant.jpg", image_file, "image/jpeg")
             }
-
             response = requests.post(
                 url,
                 params=params,
                 files=files,
-                data=data,
-                timeout=30
+                data={"organs": "auto"},
+                timeout=30,
             )
 
-        # =========================
-        # Check Response
-        # =========================
-
         if response.status_code != 200:
-
             return {
-                "error": (
-                    f"PlantNet Error "
-                    f"{response.status_code}\n"
-                    f"{response.text}"
-                )
+                "error": f"PlantNet Error {response.status_code}",
+                "error_code": "service_error",
             }
 
         result = response.json()
 
-    except FileNotFoundError:
-
+    except (UnidentifiedImageError, OSError):
         return {
-            "error": "فایل تصویر پیدا نشد."
+            "error": "فایل ارسالی تصویر قابل پردازشی نیست.",
+            "error_code": "invalid_image",
         }
-
-    except Exception as error:
-
+    except requests.Timeout:
         return {
-            "error": (
-                f"خطا در پردازش تصویر:\n"
-                f"{error}"
-            )
+            "error": "مهلت پاسخ‌گویی PlantNet به پایان رسید.",
+            "error_code": "timeout",
         }
-
-    # =========================
-    # Extract Results
-    # =========================
+    except requests.RequestException as error:
+        return {
+            "error": f"خطا در ارتباط با PlantNet: {error}",
+            "error_code": "service_error",
+        }
+    except ValueError:
+        return {
+            "error": "پاسخ PlantNet در قالب قابل‌خواندن نبود.",
+            "error_code": "service_error",
+        }
+    finally:
+        if converted_path and os.path.exists(converted_path):
+            try:
+                os.remove(converted_path)
+            except OSError:
+                pass
 
     plants = []
-
-    for item in result.get(
-        "results",
-        []
-    ):
-
-        species = item.get(
-            "species",
-            {}
-        )
-
+    for item in result.get("results", []):
+        species = item.get("species", {})
         plants.append({
-            "scientific_name": species.get(
-                "scientificNameWithoutAuthor"
-            ),
-
-            "common_names": species.get(
-                "commonNames",
-                []
-            ),
-
-            "confidence": item.get(
-                "score"
-            )
+            "scientific_name": species.get("scientificNameWithoutAuthor"),
+            "common_names": species.get("commonNames", []),
+            "confidence": item.get("score"),
         })
 
+    best_match = result.get("bestMatch")
+    if not best_match:
+        return {
+            "error": "گیاهی در این تصویر شناسایی نشد.",
+            "error_code": "no_match",
+        }
+
     return {
-        "best_match": result.get(
-            "bestMatch"
-        ),
-
-        "plants": plants
+        "best_match": best_match,
+        "plants": plants,
     }
-
 
 
 # =========================
@@ -505,7 +481,7 @@ def run_agent(user_question):
     ]
 
     for _ in range(3):
-        response = client.chat.completions.create(
+        response = get_client().chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
             tools=tools,
@@ -558,7 +534,7 @@ def stream_test(user_question):
         }
     ]
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
         stream=True
@@ -586,7 +562,7 @@ def stream_agent_response(user_question):
         }
     ]
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
         stream=True
@@ -715,7 +691,7 @@ def build_plant_profile(plant_result):
 - خروجی فقط JSON معتبر باشد.
 """
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
             {
@@ -731,6 +707,8 @@ def build_plant_profile(plant_result):
     )
 
     content = response.choices[0].message.content
+    if not content:
+        return None
 
     try:
         return json.loads(content)
@@ -796,7 +774,7 @@ def search_disease(disease_query):
 - خروجی فقط JSON معتبر باشد.
 """
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
             {
@@ -866,7 +844,7 @@ def generate_diet_plan(request_data):
 - زبان پاسخ فارسی باشد.
 """
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
             {"role": "system", "content": system_prompt},
