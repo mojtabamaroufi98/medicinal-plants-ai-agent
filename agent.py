@@ -1,6 +1,8 @@
 import json
-import mimetypes
 import os
+from functools import lru_cache
+from io import BytesIO
+
 from PIL import Image
 import requests
 from dotenv import load_dotenv
@@ -14,21 +16,28 @@ from openai import OpenAI
 
 load_dotenv()
 
-api_key = os.getenv("OPENROUTER_API_KEY")
-plantNet_api_key = os.getenv("PLANTNET_API_KEY")
+class MissingServiceKey(RuntimeError):
+    pass
 
 
-# =========================
-# AI Client
-# =========================
+def require_key(name):
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise MissingServiceKey(name)
+    return value
 
-client = OpenAI(
-    api_key=api_key,
-    base_url="https://api.sarovi.ir/v1",
-    timeout=60.0
-)
 
-MODEL_NAME ="z-ai/glm-5.3-flash"
+@lru_cache(maxsize=1)
+def get_client():
+    return OpenAI(
+        api_key=require_key("OPENROUTER_API_KEY"),
+        base_url="https://api.sarovi.ir/v1",
+        timeout=25.0,
+        max_retries=0,
+    )
+
+
+MODEL_NAME = "z-ai/glm-5.3-flash"
 
 
 # =========================
@@ -276,100 +285,38 @@ system_prompt = """
 # PlantNet
 # =========================
 def identify_plant(image_path):
-
-    url = "https://my-api.plantnet.org/v2/identify/all"
-
-    params = {
-        "api-key": plantNet_api_key,
-        "lang": "en",
-        "nb-results": 3
-    }
-
-    converted_path = "plantnet_image.jpg"
+    try:
+        with Image.open(image_path) as image, BytesIO() as jpeg:
+            image.convert("RGB").save(jpeg, format="JPEG", quality=95)
+            jpeg_bytes = jpeg.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return {"error_code": "invalid_image", "error": "فایل ارسالی تصویر قابل پردازشی نیست."}
 
     try:
-
-        # =========================
-        # Convert Image to JPEG
-        # =========================
-
-        image = Image.open(image_path)
-
-        # اگر تصویر شفافیت داشته باشد،
-        # آن را به RGB تبدیل می‌کنیم
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-
-        image.save(
-            converted_path,
-            format="JPEG",
-            quality=95
+        response = requests.post(
+            "https://my-api.plantnet.org/v2/identify/all",
+            params={"api-key": require_key("PLANTNET_API_KEY"), "lang": "en", "nb-results": 3},
+            files={"images": ("plant.jpg", jpeg_bytes, "image/jpeg")},
+            data={"organs": "auto"},
+            timeout=(5, 20),
         )
-
-        image.close()
-
-        # =========================
-        # Send Image to PlantNet
-        # =========================
-
-        with open(
-            converted_path,
-            "rb"
-        ) as image_file:
-
-            files = [
-                (
-                    "images",
-                    (
-                        "plant.jpg",
-                        image_file,
-                        "image/jpeg"
-                    )
-                )
-            ]
-
-            data = {
-                "organs": "auto"
-            }
-
-            response = requests.post(
-                url,
-                params=params,
-                files=files,
-                data=data,
-                timeout=30
-            )
-
-        # =========================
-        # Check Response
-        # =========================
-
+        if response.status_code == 404:
+            return {"error_code": "no_match", "error": "گیاهی در این تصویر شناسایی نشد."}
         if response.status_code != 200:
-
             return {
-                "error": (
-                    f"PlantNet Error "
-                    f"{response.status_code}\n"
-                    f"{response.text}"
-                )
+                "error_code": f"upstream_http_{response.status_code}",
+                "error": "سرویس شناسایی گیاه پاسخ قابل استفاده‌ای نداد.",
             }
-
         result = response.json()
+    except requests.Timeout:
+        return {"error_code": "timeout", "error": "سرویس شناسایی گیاه به‌موقع پاسخ نداد."}
+    except (requests.RequestException, ValueError):
+        return {"error_code": "upstream_error", "error": "ارتباط با سرویس شناسایی گیاه ناموفق بود."}
 
-    except FileNotFoundError:
-
-        return {
-            "error": "فایل تصویر پیدا نشد."
-        }
-
-    except Exception as error:
-
-        return {
-            "error": (
-                f"خطا در پردازش تصویر:\n"
-                f"{error}"
-            )
-        }
+    if not isinstance(result, dict):
+        return {"error_code": "invalid_response", "error": "پاسخ سرویس شناسایی معتبر نیست."}
+    if not result.get("bestMatch"):
+        return {"error_code": "no_match", "error": "گیاهی در این تصویر شناسایی نشد."}
 
     # =========================
     # Extract Results
@@ -505,7 +452,7 @@ def run_agent(user_question):
     ]
 
     for _ in range(3):
-        response = client.chat.completions.create(
+        response = get_client().chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
             tools=tools,
@@ -558,7 +505,7 @@ def stream_test(user_question):
         }
     ]
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
         stream=True
@@ -586,7 +533,7 @@ def stream_agent_response(user_question):
         }
     ]
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
         stream=True
@@ -715,7 +662,7 @@ def build_plant_profile(plant_result):
 - خروجی فقط JSON معتبر باشد.
 """
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
             {
@@ -731,25 +678,22 @@ def build_plant_profile(plant_result):
     )
 
     content = response.choices[0].message.content
+    if not isinstance(content, str):
+        return None
 
     try:
-        return json.loads(content)
-
+        parsed = json.loads(content)
     except json.JSONDecodeError:
-
+        start = content.find("{")
+        end = content.rfind("}")
+        if start == -1 or end < start:
+            return None
         try:
-            start = content.find("{")
-            end = content.rfind("}")
-
-            if start != -1 and end != -1:
-                return json.loads(
-                    content[start:end + 1]
-                )
-
+            parsed = json.loads(content[start:end + 1])
         except json.JSONDecodeError:
-            pass
+            return None
 
-        return None
+    return parsed if isinstance(parsed, dict) and parsed else None
 
 
 def search_disease(disease_query):
@@ -796,7 +740,7 @@ def search_disease(disease_query):
 - خروجی فقط JSON معتبر باشد.
 """
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
             {
@@ -866,7 +810,7 @@ def generate_diet_plan(request_data):
 - زبان پاسخ فارسی باشد.
 """
 
-    response = client.chat.completions.create(
+    response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
             {"role": "system", "content": system_prompt},
