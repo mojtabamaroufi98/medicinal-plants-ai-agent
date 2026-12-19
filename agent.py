@@ -733,7 +733,7 @@ def build_plant_profile(plant_result):
     response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": question
