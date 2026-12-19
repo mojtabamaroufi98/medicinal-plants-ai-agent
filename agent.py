@@ -26,8 +26,7 @@ MODEL_API_KEY_ENV = "OPENROUTER_API_KEY"
 PLANTNET_API_KEY_ENV = "PLANTNET_API_KEY"
 
 SAROVI_BASE_URL = "https://api.sarovi.ir/v1"
-MODEL_NAME = "openai/gpt-6.1-terra"
-
+MODEL_NAME = "deepseek/deepseek-v4.1-flash-1214"
 
 class MissingServiceKey(Exception):
     """وقتی کلید یکی از سرویس‌های خارجی تنظیم نشده باشد."""
