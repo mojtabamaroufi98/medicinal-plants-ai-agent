@@ -1,9 +1,11 @@
+
 import json
 import logging
 import mimetypes
 import os
 import tempfile
 import time
+
 from PIL import Image, UnidentifiedImageError
 import requests
 from dotenv import load_dotenv
@@ -14,14 +16,15 @@ from openai import OpenAI
 # Environment
 # =========================
 
-
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# کلیدها از Environment Variables خوانده می‌شوند؛ در Render نیازی به فایل .env نیست.
+# کلیدها از Environment Variables خوانده می‌شوند؛
+# در Render نیازی به فایل .env نیست.
 MODEL_API_KEY_ENV = "OPENROUTER_API_KEY"
 PLANTNET_API_KEY_ENV = "PLANTNET_API_KEY"
+
 SAROVI_BASE_URL = "https://api.sarovi.ir/v1"
 MODEL_NAME = "openai/gpt-6.1-terra"
 
@@ -42,6 +45,7 @@ def get_client():
     global _client
 
     api_key = os.getenv(MODEL_API_KEY_ENV)
+
     if not api_key:
         raise MissingServiceKey(MODEL_API_KEY_ENV)
 
@@ -110,6 +114,7 @@ system_prompt = """
 8. هیچ دمنوشی را درمان قطعی بیماری معرفی نکن. پیشنهادها نباید جایگزین دارو یا مراقبت پزشکی شوند. هرگز توصیه نکن که کاربر داروی تجویزی خود را بدون نظر پزشک قطع یا تغییر دهد.
 
 9. پاسخ را فارسی، کوتاه، کاربردی و متناسب با سؤال بنویس. اگر چند دمنوش معرفی می‌کنی، تعداد محدودی گزینه مرتبط ارائه بده و از فهرست‌های طولانی و غیرضروری خودداری کن.
+
 ━━━━━━━━━━━━━━━━━━━━
 🍽️ بخش سوم: رژیم غذایی
 ━━━━━━━━━━━━━━━━━━━━
@@ -279,6 +284,7 @@ system_prompt = """
 ...
 
 اگر سؤال کاربر به این ساختار نیاز ندارد، پاسخ را متناسب با سؤال تنظیم کن و از اضافه کردن بخش‌های غیرضروری خودداری کن.
+
 ━━━━━━━━━━━━━━━━━━━━
 🥗 رژیم غذایی بر اساس مزاج اعلام‌شده توسط کاربر
 ━━━━━━━━━━━━━━━━━━━━
@@ -296,42 +302,73 @@ system_prompt = """
 - رژیم را بر پایه تنوع غذایی، تعادل و محدودکردن قند، نمک و چربی‌های ناسالم تنظیم کن. مزاج اعلام‌شده نباید باعث نادیده گرفتن اصول تغذیه سالم شود.
 """
 
+
 # =========================
 # PlantNet
 # =========================
+
 def identify_plant(image_path):
     """شناسایی تصویر با PlantNet همراه با لاگ مرحله‌ای و خطاهای دسته‌بندی‌شده."""
+
     started_at = time.perf_counter()
+
     plantnet_key = os.getenv(PLANTNET_API_KEY_ENV)
+
     if not plantnet_key:
-        logger.error("PlantNet API key is missing (environment variable: %s)", PLANTNET_API_KEY_ENV)
+        logger.error(
+            "PlantNet API key is missing (environment variable: %s)",
+            PLANTNET_API_KEY_ENV,
+        )
         raise MissingServiceKey(PLANTNET_API_KEY_ENV)
 
     url = "https://my-api.plantnet.org/v2/identify/all"
+
     params = {
         "api-key": plantnet_key,
         "lang": "en",
         "nb-results": 3,
     }
+
     converted_path = None
 
     try:
         logger.info("PlantNet: image preprocessing started")
-        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_file:
+
+        with tempfile.NamedTemporaryFile(
+            suffix=".jpg",
+            delete=False
+        ) as temp_file:
             converted_path = temp_file.name
 
         with Image.open(image_path) as source_image:
             image = source_image.convert("RGB")
-            image.save(converted_path, format="JPEG", quality=95)
+            image.save(
+                converted_path,
+                format="JPEG",
+                quality=95,
+            )
             image.close()
 
         image_size = os.path.getsize(converted_path)
-        logger.info("PlantNet: image converted to JPEG (%s bytes)", image_size)
+
+        logger.info(
+            "PlantNet: image converted to JPEG (%s bytes)",
+            image_size,
+        )
 
         logger.info("PlantNet: sending identification request")
+
         request_started_at = time.perf_counter()
+
         with open(converted_path, "rb") as image_file:
-            files = {"images": ("plant.jpg", image_file, "image/jpeg")}
+            files = {
+                "images": (
+                    "plant.jpg",
+                    image_file,
+                    "image/jpeg",
+                )
+            }
+
             response = requests.post(
                 url,
                 params=params,
@@ -341,6 +378,7 @@ def identify_plant(image_path):
             )
 
         request_duration = time.perf_counter() - request_started_at
+
         logger.info(
             "PlantNet: response received (status=%s, duration=%.2fs)",
             response.status_code,
@@ -348,18 +386,21 @@ def identify_plant(image_path):
         )
 
         if response.status_code != 200:
-            # متن پاسخ فقط به‌صورت محدود در لاگ ثبت می‌شود؛ کلید API هرگز لاگ نمی‌شود.
+            # متن پاسخ فقط به‌صورت محدود در لاگ ثبت می‌شود؛
+            # کلید API هرگز لاگ نمی‌شود.
             logger.error(
                 "PlantNet: API returned HTTP %s; response_preview=%r",
                 response.status_code,
                 response.text[:500],
             )
+
             if response.status_code == 429:
                 error_code = "rate_limited"
             elif response.status_code in (401, 403):
                 error_code = "authentication_error"
             else:
                 error_code = "service_error"
+
             return {
                 "error": f"PlantNet returned HTTP {response.status_code}",
                 "error_code": error_code,
@@ -367,50 +408,79 @@ def identify_plant(image_path):
 
         try:
             result = response.json()
+
         except ValueError:
-            logger.exception("PlantNet: response JSON parsing failed")
+            logger.exception(
+                "PlantNet: response JSON parsing failed"
+            )
+
             return {
                 "error": "پاسخ PlantNet در قالب قابل‌خواندن نبود.",
                 "error_code": "invalid_response",
             }
 
     except (UnidentifiedImageError, OSError) as error:
-        logger.exception("PlantNet: image processing failed: %s", error)
+        logger.exception(
+            "PlantNet: image processing failed: %s",
+            error,
+        )
+
         return {
             "error": "فایل ارسالی تصویر قابل پردازشی نیست.",
             "error_code": "invalid_image",
         }
+
     except requests.Timeout:
-        logger.exception("PlantNet: request timed out after 30 seconds")
+        logger.exception(
+            "PlantNet: request timed out after 30 seconds"
+        )
+
         return {
             "error": "مهلت پاسخ‌گویی PlantNet به پایان رسید.",
             "error_code": "timeout",
         }
+
     except requests.RequestException as error:
-        logger.exception("PlantNet: network request failed: %s", error)
+        logger.exception(
+            "PlantNet: network request failed: %s",
+            error,
+        )
+
         return {
             "error": f"خطا در ارتباط با PlantNet: {error}",
             "error_code": "service_error",
         }
+
     finally:
         if converted_path and os.path.exists(converted_path):
             try:
                 os.remove(converted_path)
+
             except OSError:
-                logger.exception("PlantNet: could not delete converted temporary image")
+                logger.exception(
+                    "PlantNet: could not delete converted temporary image"
+                )
 
     plants = []
+
     for item in result.get("results", []):
         species = item.get("species", {})
+
         plants.append({
-            "scientific_name": species.get("scientificNameWithoutAuthor"),
+            "scientific_name": species.get(
+                "scientificNameWithoutAuthor"
+            ),
             "common_names": species.get("commonNames", []),
             "confidence": item.get("score"),
         })
 
     best_match = result.get("bestMatch")
+
     if not best_match:
-        logger.warning("PlantNet: request succeeded but no plant match was returned")
+        logger.warning(
+            "PlantNet: request succeeded but no plant match was returned"
+        )
+
         return {
             "error": "گیاهی در این تصویر شناسایی نشد.",
             "error_code": "no_match",
@@ -421,6 +491,7 @@ def identify_plant(image_path):
         len(plants),
         time.perf_counter() - started_at,
     )
+
     return {
         "best_match": best_match,
         "plants": plants,
@@ -439,15 +510,14 @@ def search_plant(plant_name):
         "query": f'"{plant_name}" AND (medicinal OR herbal OR phytotherapy)',
         "format": "json",
         "resultType": "core",
-        "pageSize": 3
+        "pageSize": 3,
     }
 
     try:
-
         response = requests.get(
             url,
             params=params,
-            timeout=10
+            timeout=10,
         )
 
         response.raise_for_status()
@@ -455,7 +525,6 @@ def search_plant(plant_name):
         data = response.json()
 
     except requests.RequestException as error:
-
         return {
             "error": f"خطا در اتصال به منبع علمی: {error}"
         }
@@ -463,18 +532,17 @@ def search_plant(plant_name):
     articles = []
 
     for article in data["resultList"]["result"]:
-
         articles.append({
             "title": article.get("title"),
             "abstract": article.get("abstractText"),
             "year": article.get("pubYear"),
             "journal": article.get("journalTitle"),
-            "doi": article.get("doi")
+            "doi": article.get("doi"),
         })
 
     return {
         "plant_name": plant_name,
-        "articles": articles
+        "articles": articles,
     }
 
 
@@ -493,12 +561,12 @@ tools = [
                 "properties": {
                     "plant_name": {
                         "type": "string",
-                        "description": "نام علمی یا نام گیاه دارویی"
+                        "description": "نام علمی یا نام گیاه دارویی",
                     }
                 },
-                "required": ["plant_name"]
-            }
-        }
+                "required": ["plant_name"],
+            },
+        },
     }
 ]
 
@@ -508,15 +576,16 @@ tools = [
 # =========================
 
 def run_agent(user_question):
+
     messages = [
         {
             "role": "system",
-            "content": system_prompt
+            "content": system_prompt,
         },
         {
             "role": "user",
-            "content": user_question
-        }
+            "content": user_question,
+        },
     ]
 
     for _ in range(3):
@@ -524,7 +593,7 @@ def run_agent(user_question):
             model=MODEL_NAME,
             messages=messages,
             tools=tools,
-            tool_choice="auto"
+            tool_choice="auto",
         )
 
         message = response.choices[0].message
@@ -554,29 +623,30 @@ def run_agent(user_question):
                     "tool_call_id": tool_call.id,
                     "content": json.dumps(
                         result,
-                        ensure_ascii=False
-                    )
+                        ensure_ascii=False,
+                    ),
                 })
 
     return "متأسفانه در حال حاضر نتوانستم پاسخ مناسبی برای سؤال شما آماده کنم."
+
 
 def stream_test(user_question):
 
     messages = [
         {
             "role": "system",
-            "content": system_prompt
+            "content": system_prompt,
         },
         {
             "role": "user",
-            "content": user_question
-        }
+            "content": user_question,
+        },
     ]
 
     response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
-        stream=True
+        stream=True,
     )
 
     for chunk in response:
@@ -588,23 +658,25 @@ def stream_test(user_question):
 
         if content:
             print(content, end="", flush=True)
+
+
 def stream_agent_response(user_question):
 
     messages = [
         {
             "role": "system",
-            "content": system_prompt
+            "content": system_prompt,
         },
         {
             "role": "user",
-            "content": user_question
-        }
+            "content": user_question,
+        },
     ]
 
     response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
-        stream=True
+        stream=True,
     )
 
     for chunk in response:
@@ -618,10 +690,12 @@ def stream_agent_response(user_question):
             yield content
 
 
-
-
+# =========================
+# Plant Research
+# =========================
 
 def research_identified_plant(plant_result):
+
     if "error" in plant_result:
         return plant_result["error"]
 
@@ -638,6 +712,7 @@ def research_identified_plant(plant_result):
             or best_match.get("name")
             or "نام علمی مشخص نیست"
         )
+
     else:
         plant_name = str(best_match)
 
@@ -680,7 +755,13 @@ def research_identified_plant(plant_result):
 
     return run_agent(question)
 
+
+# =========================
+# Build Plant Profile
+# =========================
+
 def build_plant_profile(plant_result):
+
     best_match = plant_result.get("best_match")
 
     if not best_match:
@@ -733,16 +814,21 @@ def build_plant_profile(plant_result):
     response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
-            {"role": "system", "content": system_prompt},
+            {
+                "role": "system",
+                # اصلاح خطای NameError:
+                # نام متغیر صحیح system_prompt است.
+                "content": system_prompt,
+            },
             {
                 "role": "user",
-                "content": question
-            }
+                "content": question,
+            },
         ],
-
     )
 
     content = response.choices[0].message.content
+
     if not content:
         return None
 
@@ -763,10 +849,19 @@ def build_plant_profile(plant_result):
         except json.JSONDecodeError:
             pass
 
+        logger.error(
+            "Sarovi returned an invalid JSON plant profile"
+        )
+
         return None
 
 
+# =========================
+# Disease Search
+# =========================
+
 def search_disease(disease_query):
+
     question = f"""
 درباره بیماری یا مشکل زیر یک پاسخ پژوهشی تهیه کن:
 
@@ -815,20 +910,21 @@ def search_disease(disease_query):
         messages=[
             {
                 "role": "system",
-                "content": system_prompt
+                "content": system_prompt,
             },
             {
                 "role": "user",
-                "content": question
-            }
+                "content": question,
+            },
         ],
-        temperature=0.2
+        temperature=0.2,
     )
 
     content = response.choices[0].message.content
 
     try:
         return json.loads(content)
+
     except json.JSONDecodeError:
         return {
             "id": "unknown",
@@ -836,11 +932,16 @@ def search_disease(disease_query):
             "about": content,
             "relatedPlants": [],
             "nutritionTips": [],
-            "cautions": []
+            "cautions": [],
         }
 
 
+# =========================
+# Diet Plan
+# =========================
+
 def generate_diet_plan(request_data):
+
     question = f"""
 برای کاربر زیر یک برنامه غذایی عمومی و غیرپزشکی تهیه کن:
 
@@ -883,10 +984,16 @@ def generate_diet_plan(request_data):
     response = get_client().chat.completions.create(
         model=MODEL_NAME,
         messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": question}
+            {
+                "role": "system",
+                "content": system_prompt,
+            },
+            {
+                "role": "user",
+                "content": question,
+            },
         ],
-        temperature=0.2
+        temperature=0.2,
     )
 
     content = response.choices[0].message.content
@@ -906,6 +1013,6 @@ def generate_diet_plan(request_data):
             "relatedPlants": [],
             "notes": [
                 "در حال حاضر تولید برنامه ساختاریافته با مشکل مواجه شد.",
-                content
-            ]
+                content,
+            ],
         }
