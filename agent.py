@@ -1,4 +1,6 @@
 
+import base64
+import io
 import json
 import logging
 import mimetypes
@@ -27,6 +29,7 @@ PLANTNET_API_KEY_ENV = "PLANTNET_API_KEY"
 
 SAROVI_BASE_URL = "https://api.sarovi.ir/v1"
 MODEL_NAME = "openai/gpt-6.1-sol"
+VISION_MODEL_NAME = "openai/gpt-6.1-terra"
 
 class MissingServiceKey(Exception):
     """وقتی کلید یکی از سرویس‌های خارجی تنظیم نشده باشد."""
@@ -56,6 +59,157 @@ def get_client():
         )
 
     return _client
+
+
+# =========================
+# Direct Plant Image Analysis (Sarovi Vision)
+# =========================
+
+def analyze_plant_image(image_path):
+    """
+    Identify and analyze a plant directly from its image using Sarovi Vision.
+    This function intentionally bypasses PlantNet.
+    Returns: {"plant": <existing plant profile shape>, "confidence": float}
+    """
+
+    logger.info("Sarovi Vision: preparing plant image")
+
+    # Normalize and resize the image to keep upload size and image-token cost controlled.
+    with Image.open(image_path) as source:
+        image = source.convert("RGB")
+        image.thumbnail((1280, 1280))
+
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=82, optimize=True)
+
+    image_data = base64.b64encode(buffer.getvalue()).decode("ascii")
+    image_url = f"data:image/jpeg;base64,{image_data}"
+
+    prompt = """
+تو یک متخصص شناسایی گیاهان و پژوهشگر گیاهان دارویی هستی.
+تصویر را مستقیماً بررسی کن و ابتدا تا حد امکان گیاه را شناسایی کن.
+اگر تصویر برای تشخیص گونه کافی نیست، نام گونه را قطعی اعلام نکن
+و محدودیت تشخیص را در توضیحات بنویس.
+
+فقط یک شیء JSON معتبر برگردان؛ بدون Markdown و متن اضافی.
+ساختار خروجی باید دقیقاً شامل کلیدهای زیر باشد:
+
+{
+  "plant": {
+    "id": "شناسه انگلیسی کوتاه",
+    "nameFa": "نام فارسی گیاه یا نامشخص",
+    "scientificName": "نام علمی یا نامشخص",
+    "emoji": "🌿",
+    "imageUrl": null,
+    "shortDescription": "توضیح کوتاه",
+    "benefit": "کاربرد شناخته‌شده یا نامشخص",
+    "categories": [],
+    "intro": "معرفی گیاه و میزان اطمینان در شناسایی",
+    "compounds": [],
+    "commonUses": [],
+    "evidenceLevel": "سطح شواهد علمی",
+    "evidenceNote": "توضیح محدودیت شواهد",
+    "generalUsage": "اطلاعات عمومی مصرف؛ در صورت نبود داده معتبر اعلام کن",
+    "teaRecipe": "روش تهیه فقط در صورت وجود اطلاعات معتبر",
+    "warnings": [],
+    "interactions": [],
+    "cautionGroups": []
+  },
+  "confidence": 0.0
+}
+
+قوانین:
+- همه متن‌ها فارسی باشند، به‌جز نام علمی و شناسه.
+- confidence عددی بین صفر و یک و بیانگر اطمینان مدل به شناسایی تصویری باشد.
+- از روی تصویر به‌تنهایی درباره خواص دارویی، ترکیبات شیمیایی یا ایمنی ادعای قطعی نکن.
+- اطلاعاتی را که از ظاهر تصویر قابل استنتاج نیستند، حدس نزن.
+- کاربرد سنتی را از شواهد علمی جدا کن.
+- سطح شواهد را واقع‌بینانه بیان کن؛ اگر منبع یا داده کافی نداری، صریحاً بگو.
+- هشدار، منع مصرف یا تداخل دارویی را فقط در صورت داشتن اطلاعات قابل اتکا ذکر کن.
+- گیاه را برای مصرف خوراکی یا درمان توصیه نکن؛ شناسایی تصویری می‌تواند اشتباه باشد.
+- اگر چند گیاه محتمل‌اند، عدم قطعیت را در intro و confidence منعکس کن.
+"""
+
+    logger.info("Sarovi Vision: sending image to model %s", VISION_MODEL_NAME)
+
+    response = get_client().chat.completions.create(
+        model=VISION_MODEL_NAME,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_url},
+                    },
+                ],
+            }
+        ],
+        max_tokens=1200,
+        response_format={"type": "json_object"},
+    )
+
+    usage = getattr(response, "usage", None)
+    if usage:
+        logger.info(
+            "Sarovi Vision usage: prompt_tokens=%s completion_tokens=%s total_tokens=%s",
+            getattr(usage, "prompt_tokens", None),
+            getattr(usage, "completion_tokens", None),
+            getattr(usage, "total_tokens", None),
+        )
+
+    content = response.choices[0].message.content
+    if not content:
+        raise ValueError("Sarovi Vision returned an empty response")
+
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError:
+        start = content.find("{")
+        end = content.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("Sarovi Vision returned invalid JSON")
+        result = json.loads(content[start:end + 1])
+
+    plant = result.get("plant")
+    if not isinstance(plant, dict):
+        raise ValueError("Sarovi Vision response does not contain a valid plant object")
+
+    try:
+        confidence = float(result.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    confidence = max(0.0, min(1.0, confidence))
+
+    # Ensure all fields expected by the app are present.
+    defaults = {
+        "id": "unknown",
+        "nameFa": "نامشخص",
+        "scientificName": "نامشخص",
+        "emoji": "🌿",
+        "imageUrl": None,
+        "shortDescription": "",
+        "benefit": "",
+        "categories": [],
+        "intro": "",
+        "compounds": [],
+        "commonUses": [],
+        "evidenceLevel": "نامشخص",
+        "evidenceNote": "",
+        "generalUsage": "",
+        "teaRecipe": "",
+        "warnings": [],
+        "interactions": [],
+        "cautionGroups": [],
+    }
+    for key, default in defaults.items():
+        plant.setdefault(key, default)
+
+    logger.info("Sarovi Vision: plant analysis completed (confidence=%.3f)", confidence)
+    return {"plant": plant, "confidence": confidence}
+
 
 
 # =========================
