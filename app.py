@@ -1,5 +1,11 @@
 
 import arabic_reshaper
+import json
+import mimetypes
+import os
+import uuid
+import urllib.error
+import urllib.request
 from bidi.algorithm import get_display
 
 from threading import Thread
@@ -17,11 +23,7 @@ from plyer import filechooser
 
 from persian_input import PersianTextInput
 
-from agent import (
-    run_agent,
-    identify_plant,
-    research_identified_plant
-)
+from agent import run_agent
 
 
 # =========================================================
@@ -864,46 +866,138 @@ class PlantApp(App):
         image_path
     ):
 
+        """Send the selected image to the deployed FastAPI backend."""
+        api_url = (
+            "https://medicinal-plants-ai-agent.onrender.com/api/identify"
+        )
+
         try:
-
-            result = identify_plant(
-                image_path
-            )
-
-            if "error" in result:
-
-                Clock.schedule_once(
-                    lambda dt: self.show_error(
-                        result["error"]
-                    )
+            if not os.path.isfile(image_path):
+                raise FileNotFoundError(
+                    "فایل تصویر پیدا نشد یا دسترسی به آن امکان‌پذیر نیست."
                 )
 
-                return
+            filename = os.path.basename(image_path) or "plant-image.jpg"
+            mime_type = (
+                mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+            boundary = "----DelAraBoundary" + uuid.uuid4().hex
 
+            with open(image_path, "rb") as image_file:
+                image_bytes = image_file.read()
+
+            if not image_bytes:
+                raise ValueError("فایل تصویر خالی است.")
+
+            # Build multipart/form-data without requiring an extra package.
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
+                f"Content-Type: {mime_type}\r\n\r\n"
+            ).encode("utf-8") + image_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+            request = urllib.request.Request(
+                api_url,
+                data=body,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Content-Length": str(len(body)),
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+
+            # Vision inference may take longer than a normal chat request.
+            try:
+                with urllib.request.urlopen(request, timeout=180) as response:
+                    response_text = response.read().decode("utf-8")
+            except urllib.error.HTTPError as http_error:
+                details = http_error.read().decode("utf-8", errors="replace")
+                raise RuntimeError(
+                    f"سرور خطای HTTP {http_error.code} برگرداند: {details[:1200]}"
+                )
+            except urllib.error.URLError as url_error:
+                reason = getattr(url_error, "reason", url_error)
+                raise RuntimeError(
+                    f"ارتباط با سرور برقرار نشد: {reason}"
+                )
+
+            try:
+                payload = json.loads(response_text)
+            except json.JSONDecodeError:
+                raise ValueError(
+                    "پاسخ سرور JSON معتبر نیست: " + response_text[:500]
+                )
+
+            if not isinstance(payload, dict):
+                raise ValueError("ساختار پاسخ سرور قابل شناسایی نیست.")
+
+            plant = payload.get("plant")
+            if not isinstance(plant, dict):
+                detail = payload.get("detail") or payload.get("error") or payload
+                raise ValueError(f"اطلاعات گیاه در پاسخ سرور وجود ندارد: {detail}")
+
+            result_text = self.format_plant_result(plant, payload.get("confidence"))
             Clock.schedule_once(
-                lambda dt: self.show_loading(
-                    "گیاه شناسایی شد.\n\n"
-                    "در حال بررسی منابع علمی..."
-                )
-            )
-
-            research = research_identified_plant(
-                result
-            )
-
-            Clock.schedule_once(
-                lambda dt: self.show_answer(
-                    research
-                )
+                lambda dt, text=result_text: self.show_answer(text)
             )
 
         except Exception as error:
-
+            error_message = str(error) or error.__class__.__name__
             Clock.schedule_once(
-                lambda dt: self.show_error(
-                    error
-                )
+                lambda dt, message=error_message: self.show_error(message)
             )
+
+    def format_plant_result(self, plant, confidence=None):
+        """Convert the backend's structured plant response into Persian text."""
+        def display_value(value):
+            if value is None or value == "":
+                return ""
+            if isinstance(value, (list, tuple)):
+                items = []
+                for item in value:
+                    if isinstance(item, dict):
+                        parts = [str(v) for v in item.values() if v not in (None, "")]
+                        if parts:
+                            items.append("، ".join(parts))
+                    else:
+                        items.append(str(item))
+                return "، ".join(items)
+            if isinstance(value, dict):
+                return "، ".join(
+                    f"{key}: {val}" for key, val in value.items()
+                    if val not in (None, "", [], {})
+                )
+            return str(value)
+
+        sections = [
+            ("نام گیاه", plant.get("nameFa")),
+            ("نام علمی", plant.get("scientificName")),
+            ("معرفی کوتاه", plant.get("shortDescription")),
+            ("خواص و فواید", plant.get("benefit")),
+            ("معرفی گیاه", plant.get("intro")),
+            ("ترکیبات مؤثر", plant.get("compounds")),
+            ("کاربردهای رایج", plant.get("commonUses")),
+            ("سطح شواهد علمی", plant.get("evidenceLevel")),
+            ("توضیح شواهد", plant.get("evidenceNote")),
+            ("روش مصرف عمومی", plant.get("generalUsage")),
+            ("روش تهیه دمنوش", plant.get("teaRecipe")),
+            ("هشدارها", plant.get("warnings")),
+            ("تداخل‌ها", plant.get("interactions")),
+            ("گروه‌های نیازمند احتیاط", plant.get("cautionGroups")),
+        ]
+
+        output = []
+        for title, value in sections:
+            rendered = display_value(value)
+            if rendered:
+                output.append(f"{title}:\n{rendered}")
+
+        if confidence is not None:
+            output.append(f"میزان اطمینان شناسایی: {display_value(confidence)}")
+
+        return "\n\n".join(output) or "سرور گیاه را شناسایی کرد، اما جزئیات قابل نمایش برنگرداند."
 
     # =====================================================
     # Identification Result
